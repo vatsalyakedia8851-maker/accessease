@@ -1,4 +1,4 @@
-const MODEL = "claude-haiku-5-5";
+const MODELS = [process.env.GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite"].filter(Boolean);
 const SYSTEM = {
   simplify: (lang, level) =>
     `You help blind and low-vision Grade 11-12 students study. Rewrite the student's text so it is easy to understand when HEARD (not read). Reading level: ${level}. Output language: ${lang}. Rules: short sentences; define technical terms once in plain words; never use bullets, tables, symbols or "as shown above"; spell out formulas in words (e.g. "x squared plus 2"); keep every fact correct and do not add new facts; end with one line starting "Key idea:". Return only the rewritten text.`,
@@ -10,12 +10,12 @@ const json = (statusCode, body) => ({ statusCode, headers: { "Content-Type": "ap
 
 exports.handler = async (event) => {
   if (event.httpMethod !== "POST") return json(405, { error: "Use POST." });
-  if (!process.env.ANTHROPIC_API_KEY) return json(500, { error: "Server is not configured (missing API key)." });
+  if (!process.env.GEMINI_API_KEY) return json(500, { error: "Server is not configured (missing API key)." });
   let b;
   try { b = JSON.parse(event.body || "{}"); } catch { return json(400, { error: "Bad request." }); }
 
   const lang = b.lang === "Hindi" ? "Hindi" : "English";
-  const content = [];
+  const parts = [];
   let system;
   if (b.task === "simplify") {
     const text = String(b.text || "").trim();
@@ -23,29 +23,41 @@ exports.handler = async (event) => {
     if (text.length > 6000) return json(400, { error: "Text is too long. Please send up to 6000 characters at a time." });
     const level = ["simple", "standard", "detailed"].includes(b.level) ? b.level : "simple";
     system = SYSTEM.simplify(lang, level === "simple" ? "Grade 8, very plain" : level === "standard" ? "Grade 10" : "Grade 12, keep full detail");
-    content.push({ type: "text", text });
+    parts.push({ text });
   } else if (b.task === "describe") {
     const ok = ["image/jpeg", "image/png", "image/webp", "image/gif"];
     if (!ok.includes(b.mediaType) || typeof b.image !== "string" || b.image.length < 100) return json(400, { error: "Please upload a valid image (JPG, PNG, WebP)." });
     if (b.image.length > 4500000) return json(400, { error: "Image is too large." });
     const subject = ["Science", "Mathematics", "Geography", "Economics", "General"].includes(b.subject) ? b.subject : "General";
     system = SYSTEM.describe(lang, subject);
-    content.push({ type: "image", source: { type: "base64", media_type: b.mediaType, data: b.image } });
-    content.push({ type: "text", text: "Describe this image for the student." });
+    parts.push({ inline_data: { mime_type: b.mediaType, data: b.image } });
+    parts.push({ text: "Describe this image for the student." });
   } else return json(400, { error: "Unknown task." });
 
-  try {
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: { "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-      body: JSON.stringify({ model: MODEL, max_tokens: 900, system, messages: [{ role: "user", content }] })
-    });
-    if (!r.ok) return json(502, { error: "The AI service is busy. Please try again in a moment." });
-    const data = await r.json();
-    const out = (data.content || []).filter(c => c.type === "text").map(c => c.text).join("\n").trim();
-    if (!out) return json(502, { error: "The AI returned nothing. Please try again." });
-    return json(200, { text: out });
-  } catch (e) {
-    return json(502, { error: "Could not reach the AI service." });
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [{ role: "user", parts }],
+    generationConfig: { maxOutputTokens: 2048 }
+  });
+
+  let lastStatus = 0;
+  for (const model of MODELS) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "x-goog-api-key": process.env.GEMINI_API_KEY, "content-type": "application/json" },
+        body
+      });
+      lastStatus = r.status;
+      if (r.status === 404 || r.status === 400) continue;
+      if (!r.ok) break;
+      const data = await r.json();
+      const out = ((data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [])
+        .map(p => p.text || "").join("\n").trim();
+      if (!out) return json(502, { error: "The AI returned nothing. Please try again." });
+      return json(200, { text: out });
+    } catch (e) { lastStatus = 0; }
   }
+  if (lastStatus === 429) return json(429, { error: "Too many requests right now. Please wait a minute and try again." });
+  return json(502, { error: "The AI service is busy. Please try again in a moment." });
 };
