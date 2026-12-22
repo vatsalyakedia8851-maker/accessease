@@ -1,11 +1,10 @@
-const KEY = () => process.env.OPENROUTER_API_KEY || process.env.GEMINI_API_KEY;
 const SYSTEM = {
   simplify: (lang, level) =>
     `You help blind and low-vision Grade 11-12 students study. Rewrite the student's text so it is easy to understand when HEARD (not read). Reading level: ${level}. Output language: ${lang}. Rules: short sentences; define technical terms once in plain words; never use bullets, tables, symbols or "as shown above"; spell out formulas in words (e.g. "x squared plus 2"); keep every fact correct and do not add new facts; end with one line starting "Key idea:". Return only the rewritten text.`,
   describe: (lang, subject) =>
     `You describe images for a blind Grade 11-12 student studying ${subject}. Output language: ${lang}. First line: what kind of image this is (diagram, graph, map, photo, table, equation). Then describe in a logical order (left to right or top to bottom): labels, axes, units, values, arrows, relationships, and what the image teaches. Read out ALL visible text exactly. Never guess: if something is unclear or unreadable, say "unclear". Plain sentences only, no bullets or markdown. End with one line starting "Key idea:". Return only the description.`
 };
-const json = (statusCode, body) => ({ statusCode, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const json = (status, body) => Response.json(body, { status });
 
 async function timedFetch(url, opts, ms) {
   const ctl = new AbortController();
@@ -28,11 +27,12 @@ async function freeModels() {
   return cache.list;
 }
 
-exports.handler = async (event) => {
-  if (event.httpMethod !== "POST") return json(405, { error: "Use POST." });
-  if (!KEY()) return json(500, { error: "Server is not configured (missing API key)." });
+export default async (request) => {
+  if (request.method !== "POST") return json(405, { error: "Use POST." });
+  const apiKey = Netlify.env.get("OPENROUTER_API_KEY");
+  if (!apiKey) return json(500, { error: "Server is not configured (missing API key)." });
   let b;
-  try { b = JSON.parse(event.body || "{}"); } catch { return json(400, { error: "Bad request." }); }
+  try { b = JSON.parse((await request.text()) || "{}"); } catch { return json(400, { error: "Bad request." }); }
 
   const lang = b.lang === "Hindi" ? "Hindi" : "English";
   let system, userContent, needImage = false;
@@ -58,7 +58,7 @@ exports.handler = async (event) => {
 
   const free = await freeModels();
   const pool = free.filter(m => !needImage || m.image).map(m => m.id);
-  const candidates = [process.env.OPENROUTER_MODEL, ...pool.slice(0, 3), "openrouter/free"].filter(Boolean);
+  const candidates = [Netlify.env.get("OPENROUTER_MODEL"), ...pool.slice(0, 3), "openrouter/free"].filter(Boolean);
 
   const start = Date.now();
   let lastStatus = "timeout";
@@ -68,7 +68,7 @@ exports.handler = async (event) => {
     try {
       const r = await timedFetch("https://openrouter.ai/api/v1/chat/completions", {
         method: "POST",
-        headers: { Authorization: `Bearer ${KEY()}`, "content-type": "application/json", "X-Title": "AccessEase Study" },
+        headers: { Authorization: `Bearer ${apiKey}`, "content-type": "application/json", "X-Title": "AccessEase Study" },
         body: JSON.stringify({ model, max_tokens: 900, messages: [{ role: "system", content: system }, { role: "user", content: userContent }] })
       }, Math.min(12000, left - 1000));
       if (!r.ok) { lastStatus = r.status; if (r.status === 401 || r.status === 402) break; continue; }
